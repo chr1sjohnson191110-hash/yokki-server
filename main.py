@@ -27,7 +27,7 @@ POST_MEDIA_DIR = UPLOAD_DIR / "posts"
 VIDEO_DIR = UPLOAD_DIR / "videos"
 CHAT_MEDIA_DIR = UPLOAD_DIR / "chat"
 DB_PATH = BASE_DIR / "yokki.db"
-WEB_DIST = Path(r"C:\YOKKI\web\dist")
+WEB_DIST = BASE_DIR / "dist"
 
 for d in (UPLOAD_DIR, AVATAR_DIR, COVER_DIR, POST_MEDIA_DIR, VIDEO_DIR, CHAT_MEDIA_DIR):
     d.mkdir(parents=True, exist_ok=True)
