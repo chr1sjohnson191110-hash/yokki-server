@@ -3238,6 +3238,12 @@ if (WEB_DIST / "assets").exists():
     app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="web_assets")
 
 
+
+
+# --- YOKKI EXT ROUTER (Phase 1) ---
+from yokki_ext import register_yokki_ext
+register_yokki_ext(app, get_db, get_current_user, now_iso, today_vn, UPLOAD_DIR, USE_POSTGRES)
+
 @app.get("/{full_path:path}")
 def serve_spa(full_path: str):
     if full_path.startswith(("api/", "uploads/", "ws/")):
