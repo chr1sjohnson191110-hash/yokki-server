@@ -6,6 +6,7 @@ import re
 import secrets
 import smtplib
 import sqlite3
+import threading
 import time
 import uuid
 from collections import defaultdict, deque
@@ -130,11 +131,45 @@ USE_POSTGRES = DATABASE_URL.startswith("postgresql://")
 
 if USE_POSTGRES:
     import psycopg2
+    import psycopg2.pool
     DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError, psycopg2.IntegrityError)
 else:
     DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError,)
 
 print(f"[YOKKI DB] Mode: {'POSTGRES' if USE_POSTGRES else 'SQLITE'}", flush=True)
+
+_PG_POOL = None
+_PG_POOL_LOCK = threading.Lock()
+_HAS_ID_CACHE: dict[str, bool] = {}
+
+
+def _get_pg_pool():
+    global _PG_POOL
+    if _PG_POOL is None:
+        with _PG_POOL_LOCK:
+            if _PG_POOL is None:
+                _PG_POOL = psycopg2.pool.ThreadedConnectionPool(
+                    minconn=0,
+                    maxconn=10,
+                    dsn=DATABASE_URL,
+                    connect_timeout=15,
+                    keepalives=1,
+                    keepalives_idle=30,
+                    keepalives_interval=10,
+                    keepalives_count=5,
+                )
+    return _PG_POOL
+
+
+def _extract_insert_table(tsql: str) -> Optional[str]:
+    m = re.match(
+        r"INSERT\s+INTO\s+([a-zA-Z_][a-zA-Z0-9_\"]*)",
+        tsql.lstrip(),
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        return None
+    return m.group(1).strip('"').lower()
 
 
 def _translate_sql(sql: str, has_params: bool = False) -> str:
@@ -204,8 +239,10 @@ class _PgCursorWrapper:
 
 
 class _PgConnWrapper:
-    def __init__(self, raw_conn):
+    def __init__(self, raw_conn, pool=None):
         self._conn = raw_conn
+        self._pool = pool
+        self._closed = False
 
     def _run(self, cur, tsql: str, params):
         if params:
@@ -219,22 +256,45 @@ class _PgConnWrapper:
         if not tsql:
             return _PgCursorWrapper(None)
         cur = self._conn.cursor()
-        is_insert = tsql.lstrip().upper().startswith("INSERT INTO")
-        if is_insert and "RETURNING" not in tsql.upper() and "ON CONFLICT DO NOTHING" not in tsql.upper():
-            cur.execute("SAVEPOINT yokki_lastid")
-            try:
+        upper = tsql.lstrip().upper()
+        is_insert = upper.startswith("INSERT INTO")
+        if is_insert and "RETURNING" not in upper and "ON CONFLICT DO NOTHING" not in upper:
+            tbl = _extract_insert_table(tsql)
+            has_id = _HAS_ID_CACHE.get(tbl) if tbl else None
+            if has_id is True:
                 self._run(cur, tsql.rstrip(";") + " RETURNING id", params)
                 row = cur.fetchone()
-                rc = cur.rowcount
-                cur.execute("RELEASE SAVEPOINT yokki_lastid")
-                return _PgCursorWrapper(cur, lastrowid=(row[0] if row else None), rowcount=rc)
-            except Exception as e:
-                cur.execute("ROLLBACK TO SAVEPOINT yokki_lastid")
-                cur.execute("RELEASE SAVEPOINT yokki_lastid")
-                if getattr(e, "pgcode", None) != "42703":
-                    raise
-                cur = self._conn.cursor()
+                return _PgCursorWrapper(cur, lastrowid=(row[0] if row else None), rowcount=cur.rowcount)
+            if has_id is None:
+                cur.execute("SAVEPOINT yokki_lastid")
+                try:
+                    self._run(cur, tsql.rstrip(";") + " RETURNING id", params)
+                    row = cur.fetchone()
+                    rc = cur.rowcount
+                    cur.execute("RELEASE SAVEPOINT yokki_lastid")
+                    if tbl:
+                        _HAS_ID_CACHE[tbl] = True
+                    return _PgCursorWrapper(cur, lastrowid=(row[0] if row else None), rowcount=rc)
+                except Exception as e:
+                    cur.execute("ROLLBACK TO SAVEPOINT yokki_lastid")
+                    cur.execute("RELEASE SAVEPOINT yokki_lastid")
+                    if getattr(e, "pgcode", None) != "42703":
+                        raise
+                    if tbl:
+                        _HAS_ID_CACHE[tbl] = False
+                    cur = self._conn.cursor()
         self._run(cur, tsql, params)
+        return _PgCursorWrapper(cur)
+
+    def executemany(self, sql: str, seq_of_params):
+        tsql = _translate_sql(sql, has_params=True)
+        if not tsql:
+            return _PgCursorWrapper(None)
+        rows = [tuple(p) for p in seq_of_params]
+        if not rows:
+            return _PgCursorWrapper(None)
+        cur = self._conn.cursor()
+        cur.executemany(tsql, rows)
         return _PgCursorWrapper(cur)
 
     def executescript(self, script: str):
@@ -245,6 +305,9 @@ class _PgConnWrapper:
             if cleaned:
                 self.execute(cleaned)
 
+    def cursor(self):
+        return self._conn.cursor()
+
     def commit(self):
         self._conn.commit()
 
@@ -252,7 +315,31 @@ class _PgConnWrapper:
         self._conn.rollback()
 
     def close(self):
-        self._conn.close()
+        if self._closed:
+            return
+        self._closed = True
+        if self._pool is not None:
+            try:
+                if self._conn.closed:
+                    self._pool.putconn(self._conn, close=True)
+                    return
+                if self._conn.info.transaction_status != 0:
+                    self._conn.rollback()
+                self._pool.putconn(self._conn)
+            except Exception:
+                try:
+                    self._pool.putconn(self._conn, close=True)
+                except Exception:
+                    pass
+        else:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    def __del__(self):
+        if not getattr(self, "_closed", True):
+            self.close()
 
     def __enter__(self):
         return self
@@ -266,8 +353,15 @@ class _PgConnWrapper:
 
 def get_db():
     if USE_POSTGRES:
-        raw = psycopg2.connect(DATABASE_URL)
-        return _PgConnWrapper(raw)
+        pool = _get_pg_pool()
+        for _ in range(3):
+            raw = pool.getconn()
+            if raw.closed:
+                pool.putconn(raw, close=True)
+                continue
+            return _PgConnWrapper(raw, pool=pool)
+        raw = psycopg2.connect(DATABASE_URL, connect_timeout=15)
+        return _PgConnWrapper(raw, pool=None)
     conn = sqlite3.connect(str(DB_PATH), timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
