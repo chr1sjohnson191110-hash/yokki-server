@@ -35,6 +35,26 @@ class GroupRequestActionBody(BaseModel):
     action: str  # approve | reject
 
 
+class UpdateEventBody(BaseModel):
+    title: Optional[str] = None
+    description: Optional[str] = None
+    location: Optional[str] = None
+    starts_at: Optional[str] = None
+
+
+class UpdateMarketBody(BaseModel):
+    title: Optional[str] = None
+    price: Optional[str] = None
+    category: Optional[str] = None
+    location: Optional[str] = None
+    description: Optional[str] = None
+    image_url: Optional[str] = None
+
+
+class MarketStatusBody(BaseModel):
+    status: str  # open | sold
+
+
 class CreateEventBody(BaseModel):
     title: str
     description: str = ""
@@ -48,6 +68,7 @@ class CreateMarketBody(BaseModel):
     category: str = "Đồ cũ"
     location: str = ""
     description: str = ""
+    image_url: str = ""
 
 
 def register_yokki_community(app, get_db, get_current_user, now_iso, use_postgres: bool = False):
@@ -207,8 +228,10 @@ def register_yokki_community(app, get_db, get_current_user, now_iso, use_postgre
                 category TEXT DEFAULT 'Đồ cũ',
                 location TEXT DEFAULT '',
                 description TEXT DEFAULT '',
+                image_url TEXT DEFAULT '',
                 status TEXT DEFAULT 'open',
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                updated_at TEXT DEFAULT ''
             )
             """,
         ]
@@ -216,6 +239,8 @@ def register_yokki_community(app, get_db, get_current_user, now_iso, use_postgre
             conn.execute(q(st))
         conn.commit()
         ensure_column(conn, "yokki_group_posts", "updated_at", "TEXT DEFAULT ''")
+        ensure_column(conn, "yokki_market_items", "image_url", "TEXT DEFAULT ''")
+        ensure_column(conn, "yokki_market_items", "updated_at", "TEXT DEFAULT ''")
         conn.commit()
 
     def ensure_ready():
@@ -458,6 +483,12 @@ def register_yokki_community(app, get_db, get_current_user, now_iso, use_postgre
             my_role = _group_role(conn, group_id, g["owner_id"], u["id"])
             if my_role not in ("owner", "admin") and u.get("role") != "owner":
                 raise HTTPException(status_code=403, detail="Chỉ Chủ nhóm hoặc Admin mới duyệt được yêu cầu")
+            pending_req = conn.execute(
+                q("SELECT id FROM yokki_group_join_requests WHERE group_id = ? AND user_id = ? AND status = 'pending' ORDER BY id DESC LIMIT 1"),
+                (group_id, req_user_id),
+            ).fetchone()
+            if not pending_req:
+                raise HTTPException(status_code=404, detail="Không tìm thấy yêu cầu tham gia đang chờ duyệt")
             if action == "approve":
                 conn.execute(
                     q("UPDATE yokki_group_join_requests SET status = 'approved' WHERE group_id = ? AND user_id = ? AND status = 'pending'"),
@@ -829,23 +860,43 @@ def register_yokki_community(app, get_db, get_current_user, now_iso, use_postgre
 
     # --- SU KIEN (EVENTS) ---
     @router.get("/events")
-    def list_events(u: dict = Depends(get_current_user)):
+    def list_events(
+        search: str = Query(default=""),
+        filter_mode: str = Query(default="all", alias="filter"),
+        u: dict = Depends(get_current_user),
+    ):
         conn = ensure_ready()
         try:
-            rows = conn.execute(
-                q(
-                    """
-                    SELECT e.*, u.display_name AS creator_name, u.username AS creator_username,
-                           (SELECT COUNT(*) FROM yokki_event_rsvps r WHERE r.event_id = e.id AND r.status = 'going') AS going_count,
-                           EXISTS(SELECT 1 FROM yokki_event_rsvps r2 WHERE r2.event_id = e.id AND r2.user_id = ? AND r2.status = 'going') AS is_going
-                    FROM yokki_events e
-                    LEFT JOIN users u ON u.id = e.creator_id
-                    ORDER BY e.id DESC
-                    """
-                ),
-                (u["id"],),
-            ).fetchall()
-            return [dict(r) for r in rows]
+            sql = (
+                "SELECT e.*, u.display_name AS creator_name, u.username AS creator_username, u.avatar_url AS creator_avatar_url, "
+                "(SELECT COUNT(*) FROM yokki_event_rsvps r WHERE r.event_id = e.id AND r.status = 'going') AS going_count, "
+                "EXISTS(SELECT 1 FROM yokki_event_rsvps r2 WHERE r2.event_id = e.id AND r2.user_id = ? AND r2.status = 'going') AS is_going "
+                "FROM yokki_events e "
+                "LEFT JOIN users u ON u.id = e.creator_id "
+                "WHERE 1=1"
+            )
+            params: list = [u["id"]]
+            fmode = (filter_mode or "all").strip().lower()
+            if fmode == "going":
+                sql += " AND EXISTS(SELECT 1 FROM yokki_event_rsvps rg WHERE rg.event_id = e.id AND rg.user_id = ? AND rg.status = 'going')"
+                params.append(u["id"])
+            elif fmode == "mine":
+                sql += " AND e.creator_id = ?"
+                params.append(u["id"])
+            term = (search or "").strip().lower()
+            if term:
+                like = f"%{term}%"
+                sql += " AND (LOWER(e.title) LIKE ? OR LOWER(e.description) LIKE ? OR LOWER(e.location) LIKE ?)"
+                params.extend([like, like, like])
+            sql += " ORDER BY e.id DESC LIMIT 120"
+            rows = conn.execute(q(sql), tuple(params)).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["is_going"] = bool(d.get("is_going"))
+                d["going_count"] = int(d.get("going_count") or 0)
+                out.append(d)
+            return out
         finally:
             conn.close()
 
@@ -870,7 +921,12 @@ def register_yokki_community(app, get_db, get_current_user, now_iso, use_postgre
                     now_s,
                 ),
             )
-            eid = cur.lastrowid
+            eid = _insert_id(
+                conn,
+                cur,
+                "SELECT id FROM yokki_events WHERE creator_id = ? AND title = ? AND created_at = ? ORDER BY id DESC LIMIT 1",
+                (u["id"], title[:120], now_s),
+            )
             if eid:
                 conn.execute(
                     q("INSERT INTO yokki_event_rsvps (event_id, user_id, status, updated_at) VALUES (?, ?, 'going', ?)"),
@@ -878,6 +934,69 @@ def register_yokki_community(app, get_db, get_current_user, now_iso, use_postgre
                 )
             conn.commit()
             return {"ok": True, "id": eid, "title": title[:120]}
+        finally:
+            conn.close()
+
+    @router.post("/events/{event_id}/update")
+    def update_event(event_id: int, body: UpdateEventBody, u: dict = Depends(get_current_user)):
+        conn = ensure_ready()
+        try:
+            ev = conn.execute(q("SELECT * FROM yokki_events WHERE id = ?"), (event_id,)).fetchone()
+            if not ev:
+                raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện")
+            if int(ev["creator_id"]) != int(u["id"]) and u.get("role") != "owner":
+                raise HTTPException(status_code=403, detail="Chỉ người tạo sự kiện mới được sửa")
+            new_title = ev["title"] if body.title is None else (body.title or "").strip()[:120]
+            if len(new_title) < 2:
+                raise HTTPException(status_code=400, detail="Tên sự kiện tối thiểu 2 ký tự")
+            new_desc = ev["description"] if body.description is None else (body.description or "").strip()[:500]
+            new_loc = ev["location"] if body.location is None else (body.location or "").strip()[:160]
+            new_starts = ev["starts_at"] if body.starts_at is None else (body.starts_at or "").strip()[:80]
+            conn.execute(
+                q("UPDATE yokki_events SET title = ?, description = ?, location = ?, starts_at = ? WHERE id = ?"),
+                (new_title, new_desc, new_loc, new_starts, event_id),
+            )
+            conn.commit()
+            return {"ok": True, "id": event_id}
+        finally:
+            conn.close()
+
+    @router.delete("/events/{event_id}")
+    def delete_event(event_id: int, u: dict = Depends(get_current_user)):
+        conn = ensure_ready()
+        try:
+            ev = conn.execute(q("SELECT * FROM yokki_events WHERE id = ?"), (event_id,)).fetchone()
+            if not ev:
+                raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện")
+            if int(ev["creator_id"]) != int(u["id"]) and u.get("role") != "owner":
+                raise HTTPException(status_code=403, detail="Chỉ người tạo sự kiện mới được xóa")
+            conn.execute(q("DELETE FROM yokki_event_rsvps WHERE event_id = ?"), (event_id,))
+            conn.execute(q("DELETE FROM yokki_events WHERE id = ?"), (event_id,))
+            conn.commit()
+            return {"ok": True, "id": event_id}
+        finally:
+            conn.close()
+
+    @router.get("/events/{event_id}/rsvps")
+    def list_event_rsvps(event_id: int, u: dict = Depends(get_current_user)):
+        conn = ensure_ready()
+        try:
+            ev = conn.execute(q("SELECT id FROM yokki_events WHERE id = ?"), (event_id,)).fetchone()
+            if not ev:
+                raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện")
+            rows = conn.execute(
+                q(
+                    """
+                    SELECT r.user_id, r.updated_at, u.username, u.display_name, u.avatar_url
+                    FROM yokki_event_rsvps r
+                    JOIN users u ON u.id = r.user_id
+                    WHERE r.event_id = ? AND r.status = 'going'
+                    ORDER BY r.id ASC LIMIT 100
+                    """
+                ),
+                (event_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
         finally:
             conn.close()
 
@@ -916,7 +1035,7 @@ def register_yokki_community(app, get_db, get_current_user, now_iso, use_postgre
                 q("SELECT COUNT(*) AS c FROM yokki_event_rsvps WHERE event_id = ? AND status = 'going'"),
                 (event_id,),
             ).fetchone()
-            return {"ok": True, "is_going": going, "going_count": cnt_row["c"] if cnt_row else 0}
+            return {"ok": True, "is_going": going, "going_count": int(cnt_row["c"] or 0) if cnt_row else 0}
         finally:
             conn.close()
 
@@ -946,17 +1065,25 @@ def register_yokki_community(app, get_db, get_current_user, now_iso, use_postgre
     def list_market(
         q_text: str = Query(default="", alias="q"),
         category: str = Query(default=""),
+        status_filter: str = Query(default="open", alias="status"),
         u: dict = Depends(get_current_user),
     ):
         conn = ensure_ready()
         try:
             sql = (
-                "SELECT m.*, u.username AS seller_username, u.display_name AS seller_name "
+                "SELECT m.*, u.username AS seller_username, u.display_name AS seller_name, u.avatar_url AS seller_avatar_url "
                 "FROM yokki_market_items m "
                 "LEFT JOIN users u ON u.id = m.seller_id "
-                "WHERE m.status = 'open'"
+                "WHERE 1=1"
             )
             params: list = []
+            st = (status_filter or "open").strip().lower()
+            if st == "mine":
+                sql += " AND m.seller_id = ?"
+                params.append(u["id"])
+            elif st in ("open", "sold"):
+                sql += " AND m.status = ?"
+                params.append(st)
             if category.strip() and category.strip() != "Tất cả":
                 sql += " AND m.category = ?"
                 params.append(category.strip())
@@ -965,7 +1092,7 @@ def register_yokki_community(app, get_db, get_current_user, now_iso, use_postgre
                 sql += " AND (LOWER(m.title) LIKE ? OR LOWER(m.description) LIKE ? OR LOWER(m.location) LIKE ?)"
                 like = f"%{term}%"
                 params.extend([like, like, like])
-            sql += " ORDER BY m.id DESC LIMIT 100"
+            sql += " ORDER BY m.id DESC LIMIT 120"
             rows = conn.execute(q(sql), tuple(params)).fetchall()
             return [dict(r) for r in rows]
         finally:
@@ -976,14 +1103,15 @@ def register_yokki_community(app, get_db, get_current_user, now_iso, use_postgre
         title = (body.title or "").strip()
         if len(title) < 2:
             raise HTTPException(status_code=400, detail="Tiêu đề tin đăng tối thiểu 2 ký tự")
+        img_url = _sanitize_url(getattr(body, "image_url", "") or "")
         conn = ensure_ready()
         try:
             now_s = now_iso()
             cur = conn.execute(
                 q(
                     """
-                    INSERT INTO yokki_market_items (seller_id, title, price, category, location, description, status, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, 'open', ?)
+                    INSERT INTO yokki_market_items (seller_id, title, price, category, location, description, image_url, status, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, '')
                     """
                 ),
                 (
@@ -993,11 +1121,87 @@ def register_yokki_community(app, get_db, get_current_user, now_iso, use_postgre
                     (body.category or "Đồ cũ").strip()[:40],
                     (body.location or "").strip()[:120],
                     (body.description or "").strip()[:800],
+                    img_url,
                     now_s,
                 ),
             )
             conn.commit()
-            return {"ok": True, "id": cur.lastrowid, "title": title[:120]}
+            mid = _insert_id(
+                conn,
+                cur,
+                "SELECT id FROM yokki_market_items WHERE seller_id = ? AND title = ? AND created_at = ? ORDER BY id DESC LIMIT 1",
+                (u["id"], title[:120], now_s),
+            )
+            return {"ok": True, "id": mid, "title": title[:120]}
+        finally:
+            conn.close()
+
+    @router.post("/market/{item_id}/update")
+    def update_market_item(item_id: int, body: UpdateMarketBody, u: dict = Depends(get_current_user)):
+        conn = ensure_ready()
+        try:
+            it = conn.execute(q("SELECT * FROM yokki_market_items WHERE id = ?"), (item_id,)).fetchone()
+            if not it:
+                raise HTTPException(status_code=404, detail="Không tìm thấy tin đăng")
+            if int(it["seller_id"]) != int(u["id"]) and u.get("role") != "owner":
+                raise HTTPException(status_code=403, detail="Chỉ người đăng tin mới được sửa")
+            new_title = it["title"] if body.title is None else (body.title or "").strip()[:120]
+            if len(new_title) < 2:
+                raise HTTPException(status_code=400, detail="Tiêu đề tin đăng tối thiểu 2 ký tự")
+            new_price = it["price"] if body.price is None else ((body.price or "").strip()[:60] or "Thỏa thuận")
+            new_cat = it["category"] if body.category is None else ((body.category or "").strip()[:40] or "Đồ cũ")
+            new_loc = it["location"] if body.location is None else (body.location or "").strip()[:120]
+            new_desc = it["description"] if body.description is None else (body.description or "").strip()[:800]
+            cur_img = it["image_url"] if "image_url" in it.keys() else ""
+            new_img = cur_img if body.image_url is None else _sanitize_url(body.image_url)
+            conn.execute(
+                q(
+                    """
+                    UPDATE yokki_market_items
+                    SET title = ?, price = ?, category = ?, location = ?, description = ?, image_url = ?, updated_at = ?
+                    WHERE id = ?
+                    """
+                ),
+                (new_title, new_price, new_cat, new_loc, new_desc, new_img, now_iso(), item_id),
+            )
+            conn.commit()
+            return {"ok": True, "id": item_id}
+        finally:
+            conn.close()
+
+    @router.post("/market/{item_id}/status")
+    def update_market_status(item_id: int, body: MarketStatusBody, u: dict = Depends(get_current_user)):
+        new_st = (body.status or "").strip().lower()
+        if new_st not in ("open", "sold"):
+            raise HTTPException(status_code=400, detail="Trạng thái không hợp lệ")
+        conn = ensure_ready()
+        try:
+            it = conn.execute(q("SELECT * FROM yokki_market_items WHERE id = ?"), (item_id,)).fetchone()
+            if not it:
+                raise HTTPException(status_code=404, detail="Không tìm thấy tin đăng")
+            if int(it["seller_id"]) != int(u["id"]) and u.get("role") != "owner":
+                raise HTTPException(status_code=403, detail="Chỉ người đăng tin mới đổi được trạng thái")
+            conn.execute(
+                q("UPDATE yokki_market_items SET status = ?, updated_at = ? WHERE id = ?"),
+                (new_st, now_iso(), item_id),
+            )
+            conn.commit()
+            return {"ok": True, "id": item_id, "status": new_st}
+        finally:
+            conn.close()
+
+    @router.delete("/market/{item_id}")
+    def delete_market_item(item_id: int, u: dict = Depends(get_current_user)):
+        conn = ensure_ready()
+        try:
+            it = conn.execute(q("SELECT * FROM yokki_market_items WHERE id = ?"), (item_id,)).fetchone()
+            if not it:
+                raise HTTPException(status_code=404, detail="Không tìm thấy tin đăng")
+            if int(it["seller_id"]) != int(u["id"]) and u.get("role") != "owner":
+                raise HTTPException(status_code=403, detail="Chỉ người đăng tin mới được xóa")
+            conn.execute(q("DELETE FROM yokki_market_items WHERE id = ?"), (item_id,))
+            conn.commit()
+            return {"ok": True, "id": item_id}
         finally:
             conn.close()
 
