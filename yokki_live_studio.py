@@ -10,6 +10,11 @@ class CreateLiveBody(BaseModel):
     category: str = "Giải trí"
 
 
+class UpdateLiveBody(BaseModel):
+    title: Optional[str] = None
+    category: Optional[str] = None
+
+
 class GiftBody(BaseModel):
     gift_name: str = "Tim Lửa"
     coins: int = 10
@@ -267,6 +272,54 @@ def register_yokki_live_studio(app, get_db, get_current_user, now_iso, use_postg
         finally:
             conn.close()
 
+    @router.post("/lives/{live_id}/update")
+    def update_live(live_id: int, body: UpdateLiveBody, u: dict = Depends(get_current_user)):
+        conn = ensure_ready()
+        try:
+            room = conn.execute(q("SELECT * FROM yokki_live_rooms WHERE id = ?"), (live_id,)).fetchone()
+            if not room:
+                raise HTTPException(status_code=404, detail="Không tìm thấy phòng live")
+            if not _is_owner_or(u, room["host_id"]):
+                raise HTTPException(status_code=403, detail="Chỉ chủ phòng hoặc Owner mới sửa được thông tin live")
+            if room["status"] != "live":
+                raise HTTPException(status_code=400, detail="Phòng live đã kết thúc")
+            new_title = room["title"] if body.title is None else (body.title or "").strip()[:120]
+            if len(new_title) < 2:
+                raise HTTPException(status_code=400, detail="Tiêu đề livestream tối thiểu 2 ký tự")
+            new_cat = room["category"] if body.category is None else ((body.category or "").strip()[:40] or "Giải trí")
+            conn.execute(
+                q("UPDATE yokki_live_rooms SET title = ?, category = ? WHERE id = ?"),
+                (new_title, new_cat, live_id),
+            )
+            conn.commit()
+            updated = conn.execute(q("SELECT * FROM yokki_live_rooms WHERE id = ?"), (live_id,)).fetchone()
+            return {"ok": True, "room": dict(updated)}
+        finally:
+            conn.close()
+
+    @router.get("/lives/{live_id}/gifts")
+    def list_live_gifts(live_id: int, u: dict = Depends(get_current_user)):
+        conn = ensure_ready()
+        try:
+            room = conn.execute(q("SELECT id FROM yokki_live_rooms WHERE id = ?"), (live_id,)).fetchone()
+            if not room:
+                raise HTTPException(status_code=404, detail="Không tìm thấy phòng live")
+            rows = conn.execute(
+                q(
+                    """
+                    SELECT g.*, u.username AS sender_username, u.display_name AS sender_name
+                    FROM yokki_live_gifts g
+                    LEFT JOIN users u ON u.id = g.sender_id
+                    WHERE g.live_id = ?
+                    ORDER BY g.id DESC LIMIT 30
+                    """
+                ),
+                (live_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
     @router.post("/lives/{live_id}/end")
     def end_live(live_id: int, u: dict = Depends(get_current_user)):
         conn = ensure_ready()
@@ -495,6 +548,8 @@ def register_yokki_live_studio(app, get_db, get_current_user, now_iso, use_postg
             ).fetchone()
             if not prod:
                 raise HTTPException(status_code=404, detail="Sản phẩm không còn mở bán")
+            if int(prod["seller_id"] or 0) == int(u["id"]):
+                raise HTTPException(status_code=400, detail="Bạn không thể tự đặt mua sản phẩm của chính mình")
             if int(prod["stock"] or 0) < qty:
                 raise HTTPException(status_code=400, detail=f"Tồn kho chỉ còn {int(prod['stock'] or 0)} sản phẩm")
 
@@ -678,14 +733,37 @@ def register_yokki_live_studio(app, get_db, get_current_user, now_iso, use_postg
         plist = (body.playlist_name or ("Danh sách yêu thích" if mode == "playlist" else "")).strip()[:80]
         conn = ensure_ready()
         try:
+            now_s = now_iso()
             cur = conn.execute(
                 q(
                     "INSERT INTO yokki_video_remixes (user_id, mode, source_label, caption, playlist_name, created_at) VALUES (?, ?, ?, ?, ?, ?)"
                 ),
-                (u["id"], mode, (body.source_label or "").strip()[:120], cap[:400], plist, now_iso()),
+                (u["id"], mode, (body.source_label or "").strip()[:120], cap[:400], plist, now_s),
             )
             conn.commit()
-            return {"ok": True, "id": cur.lastrowid, "mode": mode}
+            rid = cur.lastrowid
+            if not rid:
+                r_rid = conn.execute(
+                    q("SELECT id FROM yokki_video_remixes WHERE user_id = ? AND created_at = ? ORDER BY id DESC LIMIT 1"),
+                    (u["id"], now_s),
+                ).fetchone()
+                rid = r_rid["id"] if r_rid else 0
+            return {"ok": True, "id": rid, "mode": mode}
+        finally:
+            conn.close()
+
+    @router.delete("/remixes/{remix_id}")
+    def delete_remix(remix_id: int, u: dict = Depends(get_current_user)):
+        conn = ensure_ready()
+        try:
+            row = conn.execute(q("SELECT * FROM yokki_video_remixes WHERE id = ?"), (remix_id,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Không tìm thấy remix")
+            if not _is_owner_or(u, row["user_id"]):
+                raise HTTPException(status_code=403, detail="Chỉ người tạo hoặc Owner mới xóa được")
+            conn.execute(q("DELETE FROM yokki_video_remixes WHERE id = ?"), (remix_id,))
+            conn.commit()
+            return {"ok": True, "id": remix_id}
         finally:
             conn.close()
 
