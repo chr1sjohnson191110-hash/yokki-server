@@ -2242,25 +2242,61 @@ def global_search(
 @app.get("/api/users")
 def list_users(u: dict = Depends(get_current_user)):
     conn = get_db()
-    rows = conn.execute(
-        "SELECT id, username, display_name, role, avatar_url, bio, status_text FROM users WHERE id != ? ORDER BY id ASC",
-        (u["id"],),
-    ).fetchall()
-    result = []
-    for r in rows:
-        item = dict(r)
-        item["online"] = r["id"] in clients
-        item["streak"] = get_streak(conn, u["id"], r["id"])
-        item["friendship_status"] = get_friendship_status(conn, u["id"], r["id"])
-        item["is_following"] = bool(
-            conn.execute(
-                "SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?",
-                (u["id"], r["id"]),
-            ).fetchone()
-        )
-        result.append(item)
-    conn.close()
-    return result
+    try:
+        uid = u["id"]
+        rows = conn.execute(
+            "SELECT id, username, display_name, role, avatar_url, bio, status_text FROM users WHERE id != ? ORDER BY id ASC",
+            (uid,),
+        ).fetchall()
+        if not rows:
+            return []
+
+        following_rows = conn.execute(
+            "SELECT following_id FROM follows WHERE follower_id = ?",
+            (uid,),
+        ).fetchall()
+        following_set = {r["following_id"] for r in following_rows}
+
+        fs_rows = conn.execute(
+            "SELECT user_id, friend_id, status FROM friendships WHERE user_id = ? OR friend_id = ?",
+            (uid, uid),
+        ).fetchall()
+        fs_map = {}
+        for fr in fs_rows:
+            a, b, st = fr["user_id"], fr["friend_id"], fr["status"]
+            other = b if a == uid else (a if b == uid else None)
+            if other is None:
+                continue
+            if st == "accepted":
+                fs_map[other] = "accepted"
+            elif st == "pending" and other not in fs_map:
+                if a == uid and b == other:
+                    fs_map[other] = "pending_sent"
+                elif b == uid and a == other:
+                    fs_map[other] = "pending_received"
+
+        streak_rows = conn.execute(
+            "SELECT pair_id, count, last_active_date FROM streaks WHERE pair_id LIKE ? OR pair_id LIKE ?",
+            (f"{uid}:%", f"%:{uid}"),
+        ).fetchall()
+        streak_map = {
+            sr["pair_id"]: {"count": sr["count"], "last_active_date": sr["last_active_date"]}
+            for sr in streak_rows
+        }
+
+        result = []
+        for r in rows:
+            other_id = r["id"]
+            item = dict(r)
+            item["online"] = other_id in clients
+            lo, hi = (uid, other_id) if uid < other_id else (other_id, uid)
+            item["streak"] = streak_map.get(f"{lo}:{hi}", {"count": 0, "last_active_date": None})
+            item["friendship_status"] = fs_map.get(other_id, "none")
+            item["is_following"] = other_id in following_set
+            result.append(item)
+        return result
+    finally:
+        conn.close()
 
 
 @app.get("/api/friends")
