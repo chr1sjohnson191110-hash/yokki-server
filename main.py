@@ -2785,6 +2785,31 @@ def create_voice_room(body: VoiceRoomBody, u: dict = Depends(get_current_user)):
     return {"id": room_id, "name": name[:60], "is_private": 1 if body.is_private else 0}
 
 
+class VoiceRoomRenameBody(BaseModel):
+    name: str
+
+
+@app.post("/api/voice/rooms/{room_id}/rename")
+async def rename_voice_room(room_id: int, body: VoiceRoomRenameBody, u: dict = Depends(get_current_user)):
+    name = body.name.strip()
+    if len(name) < 2:
+        raise HTTPException(status_code=400, detail="Tên phòng phải từ 2 ký tự trở lên")
+    conn = get_db()
+    room = conn.execute("SELECT * FROM voice_rooms WHERE id = ?", (room_id,)).fetchone()
+    if not room:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Không tìm thấy phòng")
+    if room["owner_id"] != u["id"] and u["role"] != "owner":
+        conn.close()
+        raise HTTPException(status_code=403, detail="Chỉ chủ phòng mới đổi được tên")
+    clean_name = name[:60]
+    conn.execute("UPDATE voice_rooms SET name = ? WHERE id = ?", (clean_name, room_id))
+    conn.commit()
+    conn.close()
+    await broadcast_room(room_id, {"type": "room_renamed", "room_id": room_id, "name": clean_name})
+    return {"id": room_id, "name": clean_name}
+
+
 @app.post("/api/voice/rooms/{room_id}/toggle-privacy")
 def toggle_voice_privacy(room_id: int, u: dict = Depends(get_current_user)):
     conn = get_db()
