@@ -59,6 +59,14 @@ def register_yokki_social_plus(app, get_db, get_current_user, now_iso, use_postg
             )
             """,
             f"""
+            CREATE TABLE IF NOT EXISTS yokki_fanpage_followers (
+                id {pk},
+                page_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            f"""
             CREATE TABLE IF NOT EXISTS yokki_dating_likes (
                 id {pk},
                 from_user_id INTEGER NOT NULL,
@@ -95,7 +103,17 @@ def register_yokki_social_plus(app, get_db, get_current_user, now_iso, use_postg
                     """
                 )
             ).fetchall()
-            return [dict(r) for r in rows]
+            f_rows = conn.execute(
+                q("SELECT page_id FROM yokki_fanpage_followers WHERE user_id = ?"),
+                (u["id"],),
+            ).fetchall()
+            followed_set = {r["page_id"] for r in f_rows}
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["is_followed"] = r["id"] in followed_set
+                out.append(d)
+            return out
         finally:
             conn.close()
 
@@ -104,17 +122,31 @@ def register_yokki_social_plus(app, get_db, get_current_user, now_iso, use_postg
         name = (body.name or "").strip()
         if len(name) < 2:
             raise HTTPException(status_code=400, detail="Tên Trang tối thiểu 2 ký tự")
-        budget = max(0, int(body.ad_budget or 0))
+        budget = max(0, min(int(body.ad_budget or 0), 1000000000))
         conn = ensure_ready()
         try:
+            now_s = now_iso()
             cur = conn.execute(
                 q(
                     "INSERT INTO yokki_fanpages (owner_id, name, category, description, ad_budget, followers_count, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)"
                 ),
-                (u["id"], name[:100], (body.category or "Thương hiệu").strip()[:50], (body.description or "").strip()[:300], budget, now_iso()),
+                (u["id"], name[:100], (body.category or "Thương hiệu").strip()[:50], (body.description or "").strip()[:300], budget, now_s),
             )
             conn.commit()
-            return {"ok": True, "id": cur.lastrowid, "name": name[:100]}
+            pid = cur.lastrowid
+            if not pid:
+                r_pid = conn.execute(
+                    q("SELECT id FROM yokki_fanpages WHERE owner_id = ? AND created_at = ? ORDER BY id DESC LIMIT 1"),
+                    (u["id"], now_s),
+                ).fetchone()
+                pid = r_pid["id"] if r_pid else 0
+            if pid:
+                conn.execute(
+                    q("INSERT INTO yokki_fanpage_followers (page_id, user_id, created_at) VALUES (?, ?, ?)"),
+                    (pid, u["id"], now_s),
+                )
+                conn.commit()
+            return {"ok": True, "id": pid, "name": name[:100]}
         finally:
             conn.close()
 
@@ -125,14 +157,60 @@ def register_yokki_social_plus(app, get_db, get_current_user, now_iso, use_postg
             p = conn.execute(q("SELECT id, followers_count FROM yokki_fanpages WHERE id = ?"), (page_id,)).fetchone()
             if not p:
                 raise HTTPException(status_code=404, detail="Không tìm thấy Trang")
-            nxt = int(p["followers_count"] or 0) + 1
+            ex = conn.execute(
+                q("SELECT id FROM yokki_fanpage_followers WHERE page_id = ? AND user_id = ?"),
+                (page_id, u["id"]),
+            ).fetchone()
+            if ex:
+                conn.execute(q("DELETE FROM yokki_fanpage_followers WHERE id = ?"), (ex["id"],))
+                followed = False
+                nxt = max(0, int(p["followers_count"] or 0) - 1)
+            else:
+                conn.execute(
+                    q("INSERT INTO yokki_fanpage_followers (page_id, user_id, created_at) VALUES (?, ?, ?)"),
+                    (page_id, u["id"], now_iso()),
+                )
+                followed = True
+                nxt = int(p["followers_count"] or 0) + 1
             conn.execute(q("UPDATE yokki_fanpages SET followers_count = ? WHERE id = ?"), (nxt, page_id))
             conn.commit()
-            return {"ok": True, "followers_count": nxt}
+            return {"ok": True, "followed": followed, "followers_count": nxt}
+        finally:
+            conn.close()
+
+    @router.delete("/pages/{page_id}")
+    def delete_page(page_id: int, u: dict = Depends(get_current_user)):
+        conn = ensure_ready()
+        try:
+            p = conn.execute(q("SELECT id, owner_id FROM yokki_fanpages WHERE id = ?"), (page_id,)).fetchone()
+            if not p:
+                raise HTTPException(status_code=404, detail="Không tìm thấy Trang")
+            if int(p["owner_id"] or 0) != int(u["id"]) and u.get("role") != "owner":
+                raise HTTPException(status_code=403, detail="Chỉ chủ Trang hoặc Owner mới xóa được")
+            conn.execute(q("DELETE FROM yokki_fanpage_followers WHERE page_id = ?"), (page_id,))
+            conn.execute(q("DELETE FROM yokki_fanpages WHERE id = ?"), (page_id,))
+            conn.commit()
+            return {"ok": True, "id": page_id}
         finally:
             conn.close()
 
     # --- TRANG THAI HOAT DONG & TIM QUANH DAY / HEN HO ---
+    @router.get("/activity/me")
+    def get_my_activity(u: dict = Depends(get_current_user)):
+        conn = ensure_ready()
+        try:
+            row = conn.execute(
+                q("SELECT activity_type, activity_title, area, dating_opt_in FROM yokki_user_activities WHERE user_id = ?"),
+                (u["id"],),
+            ).fetchone()
+            if not row:
+                return {"activity_type": "gaming", "activity_title": "", "area": "", "dating_opt_in": False}
+            d = dict(row)
+            d["dating_opt_in"] = bool(d.get("dating_opt_in"))
+            return d
+        finally:
+            conn.close()
+
     @router.post("/activity")
     def save_activity(body: ActivityBody, u: dict = Depends(get_current_user)):
         atype = body.activity_type if body.activity_type in ("gaming", "music", "watching") else "gaming"
@@ -191,6 +269,11 @@ def register_yokki_social_plus(app, get_db, get_current_user, now_iso, use_postg
                 (u["id"],),
             ).fetchall()
             liked_set = {r["to_user_id"] for r in liked_rows}
+            liked_me_rows = conn.execute(
+                q("SELECT from_user_id FROM yokki_dating_likes WHERE to_user_id = ?"),
+                (u["id"],),
+            ).fetchall()
+            liked_me_set = {r["from_user_id"] for r in liked_me_rows}
 
             out = []
             for r in rows:
@@ -200,6 +283,7 @@ def register_yokki_social_plus(app, get_db, get_current_user, now_iso, use_postg
                     continue
                 item = dict(r)
                 item["is_liked"] = r["id"] in liked_set
+                item["is_match"] = (r["id"] in liked_set) and (r["id"] in liked_me_set)
                 out.append(item)
             return out
         finally:
@@ -211,6 +295,12 @@ def register_yokki_social_plus(app, get_db, get_current_user, now_iso, use_postg
             raise HTTPException(status_code=400, detail="Không thể tự thích chính mình")
         conn = ensure_ready()
         try:
+            blk = conn.execute(
+                q("SELECT 1 FROM user_blocks WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)"),
+                (u["id"], target_id, target_id, u["id"]),
+            ).fetchone()
+            if blk:
+                raise HTTPException(status_code=403, detail="Không thể tương tác với người dùng này")
             ex = conn.execute(
                 q("SELECT id FROM yokki_dating_likes WHERE from_user_id = ? AND to_user_id = ?"),
                 (u["id"], target_id),
@@ -218,14 +308,20 @@ def register_yokki_social_plus(app, get_db, get_current_user, now_iso, use_postg
             if ex:
                 conn.execute(q("DELETE FROM yokki_dating_likes WHERE id = ?"), (ex["id"],))
                 liked = False
+                is_match = False
             else:
                 conn.execute(
                     q("INSERT INTO yokki_dating_likes (from_user_id, to_user_id, created_at) VALUES (?, ?, ?)"),
                     (u["id"], target_id, now_iso()),
                 )
                 liked = True
+                rev = conn.execute(
+                    q("SELECT id FROM yokki_dating_likes WHERE from_user_id = ? AND to_user_id = ?"),
+                    (target_id, u["id"]),
+                ).fetchone()
+                is_match = bool(rev)
             conn.commit()
-            return {"ok": True, "liked": liked}
+            return {"ok": True, "liked": liked, "is_match": is_match}
         finally:
             conn.close()
 
