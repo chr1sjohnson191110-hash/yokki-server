@@ -458,7 +458,7 @@ def register_yokki_ext(
                     "avatar_url": r["avatar_url"] or "",
                     "is_friend": is_fr,
                     "is_private": priv,
-                    "status_text": ("offline" if (hide_on and not is_me) else (r["status_text"] or "online")),
+                    "status_text": ((r["status_text"] or "online") if (is_me or (is_fr and not hide_on)) else "offline"),
                 }
                 if is_me or is_fr or not priv:
                     item["cover_url"] = r["cover_url"] or ""
@@ -496,9 +496,9 @@ def register_yokki_ext(
                     (target_id, u["id"], today_vn(), now_iso()),
                 )
                 conn.commit()
-            can_view = is_me or is_fr or (not bool(target["is_private"]) and not by_them)
+            can_view = (is_me or is_fr or not bool(target["is_private"])) and not by_me and not by_them
             return {
-                "can_view_content": can_view and not by_me and not by_them,
+                "can_view_content": can_view,
                 "is_friend": is_fr,
                 "is_private": bool(target["is_private"]),
                 "is_blocked_by_me": by_me,
@@ -511,8 +511,8 @@ def register_yokki_ext(
                     "avatar_url": target["avatar_url"] or "",
                     "cover_url": (target["cover_url"] or "") if can_view else "",
                     "bio": (target["bio"] or "") if can_view else "",
-                    "status_text": ("offline" if (bool(target["hide_online"]) and not is_me) else (target["status_text"] or "online")),
-                    "birthday": (target["birthday"] or "") if (can_view and target["show_birthday"]) else "",
+                    "status_text": ((target["status_text"] or "online") if (is_me or (is_fr and not bool(target["hide_online"]) and not by_me and not by_them)) else "offline"),
+                    "birthday": (target["birthday"] or "") if (can_view and (is_me or is_fr) and target["show_birthday"]) else "",
                 },
             }
         finally:
