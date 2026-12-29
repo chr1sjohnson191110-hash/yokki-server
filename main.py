@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import os
 import random
+import re
 import secrets
 import smtplib
 import sqlite3
@@ -122,7 +123,151 @@ def today_vn() -> str:
     return datetime.now(VN_TZ).strftime("%Y-%m-%d")
 
 
-def get_db() -> sqlite3.Connection:
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
+USE_POSTGRES = DATABASE_URL.startswith("postgresql://")
+
+if USE_POSTGRES:
+    import psycopg2
+    DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError, psycopg2.IntegrityError)
+else:
+    DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError,)
+
+print(f"[YOKKI DB] Mode: {'POSTGRES' if USE_POSTGRES else 'SQLITE'}", flush=True)
+
+
+def _translate_sql(sql: str, has_params: bool = False) -> str:
+    s = sql.strip()
+    if not s or s.upper().startswith("PRAGMA"):
+        return ""
+    s = re.sub(r"INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT", "SERIAL PRIMARY KEY", s, flags=re.IGNORECASE)
+    s = re.sub(r"DEFAULT\s*\(\s*datetime\(\s*'now'\s*\)\s*\)", "DEFAULT CURRENT_TIMESTAMP", s, flags=re.IGNORECASE)
+    s = re.sub(r"datetime\(\s*'now'\s*\)", "CURRENT_TIMESTAMP", s, flags=re.IGNORECASE)
+    is_ignore = bool(re.match(r"INSERT\s+OR\s+IGNORE\s+INTO", s, flags=re.IGNORECASE))
+    if is_ignore:
+        s = re.sub(r"^INSERT\s+OR\s+IGNORE\s+INTO", "INSERT INTO", s, flags=re.IGNORECASE)
+        if "ON CONFLICT" not in s.upper():
+            s = s.rstrip(";") + " ON CONFLICT DO NOTHING"
+    out = []
+    in_str = False
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if ch == "'":
+            if in_str and i + 1 < len(s) and s[i + 1] == "'":
+                out.append("''")
+                i += 2
+                continue
+            in_str = not in_str
+            out.append(ch)
+        elif ch == "%" and has_params:
+            out.append("%%")
+        elif ch == "?" and not in_str:
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class _PgRow(dict):
+    def __init__(self, cursor_desc, values):
+        self._values = tuple(values)
+        super().__init__((col[0], val) for col, val in zip(cursor_desc, values))
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
+class _PgCursorWrapper:
+    def __init__(self, cur, lastrowid=None, rowcount=None):
+        self._cur = cur
+        self.lastrowid = lastrowid
+        self.rowcount = rowcount if rowcount is not None else (cur.rowcount if cur else 0)
+
+    def fetchone(self):
+        if not self._cur or not self._cur.description:
+            return None
+        row = self._cur.fetchone()
+        return _PgRow(self._cur.description, row) if row is not None else None
+
+    def fetchall(self):
+        if not self._cur or not self._cur.description:
+            return []
+        return [_PgRow(self._cur.description, r) for r in self._cur.fetchall()]
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
+class _PgConnWrapper:
+    def __init__(self, raw_conn):
+        self._conn = raw_conn
+
+    def _run(self, cur, tsql: str, params):
+        if params:
+            cur.execute(tsql, tuple(params))
+        else:
+            cur.execute(tsql)
+
+    def execute(self, sql: str, params=()):
+        has_params = bool(params)
+        tsql = _translate_sql(sql, has_params=has_params)
+        if not tsql:
+            return _PgCursorWrapper(None)
+        cur = self._conn.cursor()
+        is_insert = tsql.lstrip().upper().startswith("INSERT INTO")
+        if is_insert and "RETURNING" not in tsql.upper() and "ON CONFLICT DO NOTHING" not in tsql.upper():
+            cur.execute("SAVEPOINT yokki_lastid")
+            try:
+                self._run(cur, tsql.rstrip(";") + " RETURNING id", params)
+                row = cur.fetchone()
+                rc = cur.rowcount
+                cur.execute("RELEASE SAVEPOINT yokki_lastid")
+                return _PgCursorWrapper(cur, lastrowid=(row[0] if row else None), rowcount=rc)
+            except Exception as e:
+                cur.execute("ROLLBACK TO SAVEPOINT yokki_lastid")
+                cur.execute("RELEASE SAVEPOINT yokki_lastid")
+                if getattr(e, "pgcode", None) != "42703":
+                    raise
+                cur = self._conn.cursor()
+        self._run(cur, tsql, params)
+        return _PgCursorWrapper(cur)
+
+    def executescript(self, script: str):
+        for stmt in script.split(";"):
+            cleaned = "\n".join(
+                ln for ln in stmt.splitlines() if not ln.strip().startswith("--")
+            ).strip()
+            if cleaned:
+                self.execute(cleaned)
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type:
+            self._conn.rollback()
+        else:
+            self._conn.commit()
+
+
+def get_db():
+    if USE_POSTGRES:
+        raw = psycopg2.connect(DATABASE_URL)
+        return _PgConnWrapper(raw)
     conn = sqlite3.connect(str(DB_PATH), timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
@@ -162,7 +307,10 @@ def _ensure_schema_migrations(conn: sqlite3.Connection):
         },
     }
     for table, additions in migrations.items():
-        cols = [row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+        if USE_POSTGRES:
+            cols = [row[0] for row in conn.execute("SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ?", (table,)).fetchall()]
+        else:
+            cols = [row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()]
         for col_name, ddl in additions.items():
             if col_name not in cols:
                 conn.execute(ddl)
@@ -825,7 +973,7 @@ def register(body: AuthBody, request: Request):
                 (first_srv["id"], new_user_id, created),
             )
         conn.commit()
-    except sqlite3.IntegrityError:
+    except DB_INTEGRITY_ERRORS:
         conn.close()
         raise HTTPException(status_code=409, detail="Username đã tồn tại")
     user = conn.execute(
@@ -2630,7 +2778,7 @@ def create_voice_room(body: VoiceRoomBody, u: dict = Depends(get_current_user)):
         )
         conn.commit()
         room_id = cur.lastrowid
-    except sqlite3.IntegrityError:
+    except DB_INTEGRITY_ERRORS:
         conn.close()
         raise HTTPException(status_code=409, detail="Mỗi tài khoản chỉ được tạo tối đa 1 phòng Voice")
     conn.close()
