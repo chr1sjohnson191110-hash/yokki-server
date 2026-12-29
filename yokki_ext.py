@@ -1188,13 +1188,29 @@ def register_yokki_ext(
             fids = _friend_ids(conn, u["id"])
             if not fids:
                 return {"milestones": STREAK_MILESTONES, "pairs": []}
+
+            ordered_fids = sorted(fids)
+            pair_map = {fid: _pair_id(u["id"], fid) for fid in ordered_fids}
+            pair_ids = list(pair_map.values())
+            placeholders = ",".join("?" for _ in pair_ids)
+
+            streak_rows = conn.execute(
+                q(f"SELECT pair_id, count FROM streaks WHERE pair_id IN ({placeholders})"),
+                tuple(pair_ids),
+            ).fetchall()
+            streak_by_pair = {r["pair_id"]: int(r["count"]) for r in streak_rows}
+
+            pet_rows = conn.execute(
+                q(f"SELECT * FROM streak_pets WHERE pair_id IN ({placeholders})"),
+                tuple(pair_ids),
+            ).fetchall()
+            pet_by_pair = {r["pair_id"]: dict(r) for r in pet_rows}
+
             results = []
-            for fid in sorted(fids):
-                pid = _pair_id(u["id"], fid)
-                st = conn.execute("SELECT count FROM streaks WHERE pair_id = ?", (pid,)).fetchone()
-                raw_count = int(st["count"]) if st else 0
+            for fid in ordered_fids:
+                pid = pair_map[fid]
+                raw_count = streak_by_pair.get(pid, 0)
                 unlocked = _unlocked_milestones(raw_count)
-                pet = conn.execute("SELECT * FROM streak_pets WHERE pair_id = ?", (pid,)).fetchone()
                 results.append({
                     "friend_id": fid,
                     "pair_id": pid,
@@ -1203,7 +1219,7 @@ def register_yokki_ext(
                     "display_count": raw_count if raw_count >= 5 else 0,
                     "unlocked_milestones": unlocked,
                     "next_milestone": next((m for m in STREAK_MILESTONES if m > raw_count), None),
-                    "pet": dict(pet) if pet else None,
+                    "pet": pet_by_pair.get(pid),
                 })
             return {"milestones": STREAK_MILESTONES, "pairs": results}
         finally:

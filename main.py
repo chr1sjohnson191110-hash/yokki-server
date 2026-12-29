@@ -3244,6 +3244,21 @@ if (WEB_DIST / "assets").exists():
 from yokki_ext import register_yokki_ext
 register_yokki_ext(app, get_db, get_current_user, now_iso, today_vn, UPLOAD_DIR, USE_POSTGRES)
 
+from yokki_servers import register_yokki_servers
+register_yokki_servers(app, get_db, get_current_user, now_iso, USE_POSTGRES)
+
+from yokki_community import register_yokki_community
+register_yokki_community(app, get_db, get_current_user, now_iso, USE_POSTGRES)
+
+from yokki_live_studio import register_yokki_live_studio
+register_yokki_live_studio(app, get_db, get_current_user, now_iso, USE_POSTGRES)
+
+from yokki_social_plus import register_yokki_social_plus
+register_yokki_social_plus(app, get_db, get_current_user, now_iso, USE_POSTGRES)
+
+from yokki_server_bots import register_yokki_server_bots
+register_yokki_server_bots(app, get_db, get_current_user, now_iso, USE_POSTGRES)
+
 @app.get("/{full_path:path}")
 def serve_spa(full_path: str):
     if full_path.startswith(("api/", "uploads/", "ws/")):
