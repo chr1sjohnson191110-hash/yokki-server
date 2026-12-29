@@ -254,10 +254,16 @@ class _PgConnWrapper:
         self._closed = False
 
     def _run(self, cur, tsql: str, params):
-        if params:
-            cur.execute(tsql, tuple(params))
-        else:
-            cur.execute(tsql)
+        sql_clean = tsql.strip()
+        try:
+            if params:
+                cur.execute(sql_clean, tuple(params))
+            else:
+                cur.execute(sql_clean)
+        except Exception as e:
+            if getattr(e, "pgcode", None) == "42601":
+                print(f"[YOKKI SQL 42601] {sql_clean[:300]} | params={params}")
+            raise
 
     def execute(self, sql: str, params=()):
         has_params = bool(params)
@@ -271,13 +277,13 @@ class _PgConnWrapper:
             tbl = _extract_insert_table(tsql)
             has_id = _HAS_ID_CACHE.get(tbl) if tbl else None
             if has_id is True:
-                self._run(cur, tsql.rstrip(";") + " RETURNING id", params)
+                self._run(cur, tsql.strip().rstrip(";").strip() + " RETURNING id", params)
                 row = cur.fetchone()
                 return _PgCursorWrapper(cur, lastrowid=(row[0] if row else None), rowcount=cur.rowcount)
             if has_id is None:
                 cur.execute("SAVEPOINT yokki_lastid")
                 try:
-                    self._run(cur, tsql.rstrip(";") + " RETURNING id", params)
+                    self._run(cur, tsql.strip().rstrip(";").strip() + " RETURNING id", params)
                     row = cur.fetchone()
                     rc = cur.rowcount
                     cur.execute("RELEASE SAVEPOINT yokki_lastid")
