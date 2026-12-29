@@ -206,6 +206,10 @@ def _translate_sql(sql: str, has_params: bool = False) -> str:
             in_str = not in_str
             out.append(ch)
         elif ch == "%" and has_params:
+            if i + 1 < len(s) and s[i + 1] == "s" and not in_str:
+                out.append("%s")
+                i += 2
+                continue
             out.append("%%")
         elif ch == "?" and not in_str:
             out.append("%s")
