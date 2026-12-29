@@ -8,6 +8,7 @@ import smtplib
 import sqlite3
 import threading
 import time
+import traceback
 import uuid
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
@@ -73,6 +74,13 @@ app.add_middleware(
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
+    pgcode = getattr(exc, "pgcode", None)
+    code_tag = f"/{pgcode}" if pgcode else ""
+    print(
+        f"[YOKKI 500] {request.method} {request.url.path} -> {type(exc).__name__}{code_tag}: {exc}",
+        flush=True,
+    )
+    print(traceback.format_exc(), flush=True)
     headers = {}
     origin = request.headers.get("origin")
     if origin:
@@ -80,7 +88,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
         headers["Access-Control-Allow-Credentials"] = "true"
     return JSONResponse(
         status_code=500,
-        content={"detail": "Lỗi hệ thống nội bộ. Vui lòng thử lại sau."},
+        content={"detail": f"L\u1ed7i h\u1ec7 th\u1ed1ng n\u1ed9i b\u1ed9 ({type(exc).__name__}{code_tag})."},
         headers=headers,
     )
 
@@ -141,6 +149,7 @@ print(f"[YOKKI DB] Mode: {'POSTGRES' if USE_POSTGRES else 'SQLITE'}", flush=True
 _PG_POOL = None
 _PG_POOL_LOCK = threading.Lock()
 _HAS_ID_CACHE: dict[str, bool] = {}
+_PG_CONN_LAST_USED: dict[int, float] = {}
 
 
 def _get_pg_pool():
@@ -321,14 +330,15 @@ class _PgConnWrapper:
         if self._pool is not None:
             try:
                 if self._conn.closed:
-                    self._pool.putconn(self._conn, close=True)
+                    _PG_CONN_LAST_USED.pop(id(self._conn), None); self._pool.putconn(self._conn, close=True)
                     return
                 if self._conn.info.transaction_status != 0:
                     self._conn.rollback()
+                _PG_CONN_LAST_USED[id(self._conn)] = time.time()
                 self._pool.putconn(self._conn)
             except Exception:
                 try:
-                    self._pool.putconn(self._conn, close=True)
+                    _PG_CONN_LAST_USED.pop(id(self._conn), None); self._pool.putconn(self._conn, close=True)
                 except Exception:
                     pass
         else:
@@ -355,10 +365,28 @@ def get_db():
     if USE_POSTGRES:
         pool = _get_pg_pool()
         for _ in range(3):
-            raw = pool.getconn()
+            try:
+                raw = pool.getconn()
+            except Exception:
+                break
             if raw.closed:
+                _PG_CONN_LAST_USED.pop(id(raw), None)
                 pool.putconn(raw, close=True)
                 continue
+            last_used = _PG_CONN_LAST_USED.get(id(raw), 0.0)
+            if last_used and (time.time() - last_used > 25):
+                try:
+                    c = raw.cursor()
+                    c.execute("SELECT 1")
+                    c.close()
+                    raw.rollback()
+                except Exception:
+                    _PG_CONN_LAST_USED.pop(id(raw), None)
+                    try:
+                        pool.putconn(raw, close=True)
+                    except Exception:
+                        pass
+                    continue
             return _PgConnWrapper(raw, pool=pool)
         raw = psycopg2.connect(DATABASE_URL, connect_timeout=15)
         return _PgConnWrapper(raw, pool=None)
