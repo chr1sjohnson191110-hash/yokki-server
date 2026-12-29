@@ -802,13 +802,58 @@ def register_yokki_ext(
         finally:
             conn.close()
 
-    # --- 5. INSTANT SNAPS (LOCKET STYLE, PERSIST UNTIL DELETED) ---
+    # --- 5. INSTANT SNAPS (LOCKET STYLE, SIGNED PRIVATE MEDIA) ---
+    _snap_priv_state = {"ready": False}
+
+    def _ensure_snap_privacy_table(conn):
+        if _snap_priv_state["ready"]:
+            return
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS snap_privacy (
+                snap_id INTEGER PRIMARY KEY,
+                privacy TEXT NOT NULL DEFAULT 'friends'
+            )
+            """
+        )
+        conn.commit()
+        _snap_priv_state["ready"] = True
+
+    def _snap_secret_key() -> bytes:
+        import hashlib, os
+        raw = (
+            os.environ.get("YOKKI_SNAP_SECRET")
+            or os.environ.get("JWT_SECRET")
+            or os.environ.get("DATABASE_URL")
+            or "yokki-local-dev-snap-secret"
+        )
+        return hashlib.sha256((raw + "|yokki-snap-v1").encode("utf-8")).digest()
+
+    def _sign_snap_url(snap_id: int, viewer_id: int, ttl: int = 3600) -> str:
+        import hashlib, hmac, time
+        exp = int(time.time()) + ttl
+        msg = f"{snap_id}:{viewer_id}:{exp}".encode("utf-8")
+        sig = hmac.new(_snap_secret_key(), msg, hashlib.sha256).hexdigest()
+        return f"/api/ext/snaps/{snap_id}/media?uid={viewer_id}&exp={exp}&sig={sig}"
+
+    def _verify_snap_sig(snap_id: int, viewer_id: int, exp: int, sig: str) -> bool:
+        import hashlib, hmac, time
+        if not sig or exp < int(time.time()):
+            return False
+        msg = f"{snap_id}:{viewer_id}:{exp}".encode("utf-8")
+        expected = hmac.new(_snap_secret_key(), msg, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, sig)
+
     @router.post("/snaps")
     async def create_snap(
         file: UploadFile = File(...),
         caption: str = Form(""),
+        privacy: str = Form("friends"),
         u: dict = Depends(get_current_user),
     ):
+        priv = (privacy or "friends").strip().lower()
+        if priv not in ("private", "friends", "public"):
+            priv = "friends"
         ext = _safe_ext(file.filename)
         if ext in ALLOWED_IMAGE_EXT:
             media_type = "image"
@@ -827,17 +872,23 @@ def register_yokki_ext(
         media_url = f"/uploads/snaps/{fname}"
         conn = get_db()
         try:
+            _ensure_snap_privacy_table(conn)
             cur = conn.execute(
                 "INSERT INTO instant_snaps (user_id, media_url, media_type, caption, created_at, is_deleted) VALUES (?, ?, ?, ?, ?, 0)",
                 (u["id"], media_url, media_type, caption.strip()[:200], now_iso()),
             )
+            snap_id = cur.lastrowid
+            if snap_id:
+                conn.execute("DELETE FROM snap_privacy WHERE snap_id = ?", (snap_id,))
+                conn.execute("INSERT INTO snap_privacy (snap_id, privacy) VALUES (?, ?)", (snap_id, priv))
             conn.commit()
             return {
-                "id": cur.lastrowid,
+                "id": snap_id,
                 "user_id": u["id"],
-                "media_url": media_url,
+                "media_url": _sign_snap_url(snap_id, u["id"]) if snap_id else media_url,
                 "media_type": media_type,
                 "caption": caption.strip()[:200],
+                "privacy": priv,
             }
         finally:
             conn.close()
@@ -846,8 +897,11 @@ def register_yokki_ext(
     def list_snaps(u: dict = Depends(get_current_user)):
         conn = get_db()
         try:
-            fids = _friend_ids(conn, u["id"])
-            fids.add(u["id"])
+            _ensure_snap_privacy_table(conn)
+            uid = u["id"]
+            fids = _friend_ids(conn, uid)
+            priv_rows = conn.execute("SELECT snap_id, privacy FROM snap_privacy").fetchall()
+            priv_map = {r["snap_id"]: r["privacy"] for r in priv_rows}
             rows = conn.execute(
                 """
                 SELECT s.id, s.user_id, s.media_url, s.media_type, s.caption, s.created_at,
@@ -859,7 +913,56 @@ def register_yokki_ext(
                 LIMIT 200
                 """
             ).fetchall()
-            return [dict(r) for r in rows if r["user_id"] in fids]
+            out = []
+            for r in rows:
+                owner_id = r["user_id"]
+                priv = priv_map.get(r["id"], "friends")
+                if owner_id != uid:
+                    b_me, b_them = _is_blocked_either(conn, uid, owner_id)
+                    if b_me or b_them:
+                        continue
+                    if priv == "private":
+                        continue
+                    if priv == "friends" and owner_id not in fids:
+                        continue
+                item = dict(r)
+                item["privacy"] = priv
+                item["media_url"] = _sign_snap_url(r["id"], uid)
+                out.append(item)
+            return out
+        finally:
+            conn.close()
+
+    @router.get("/snaps/{snap_id}/media")
+    def serve_snap_media(snap_id: int, uid: int = 0, exp: int = 0, sig: str = ""):
+        from fastapi.responses import FileResponse
+        if not uid or not _verify_snap_sig(snap_id, uid, exp, sig):
+            raise HTTPException(status_code=403, detail="Liên kết SnapCam không hợp lệ hoặc đã hết hạn")
+        conn = get_db()
+        try:
+            _ensure_snap_privacy_table(conn)
+            row = conn.execute(
+                "SELECT id, user_id, media_url, is_deleted FROM instant_snaps WHERE id = ?",
+                (snap_id,),
+            ).fetchone()
+            if not row or row["is_deleted"]:
+                raise HTTPException(status_code=404, detail="Không tìm thấy khoảnh khắc")
+            owner_id = row["user_id"]
+            if owner_id != uid:
+                b_me, b_them = _is_blocked_either(conn, uid, owner_id)
+                if b_me or b_them:
+                    raise HTTPException(status_code=403, detail="Không có quyền xem")
+                prow = conn.execute("SELECT privacy FROM snap_privacy WHERE snap_id = ?", (snap_id,)).fetchone()
+                priv = prow["privacy"] if prow else "friends"
+                if priv == "private":
+                    raise HTTPException(status_code=403, detail="Ảnh này đang để riêng tư")
+                if priv == "friends" and owner_id not in _friend_ids(conn, uid):
+                    raise HTTPException(status_code=403, detail="Chỉ bạn bè mới xem được khoảnh khắc này")
+            fname = Path(str(row["media_url"])).name
+            dest = (snaps_dir / fname).resolve()
+            if dest.parent != snaps_dir.resolve() or not dest.is_file():
+                raise HTTPException(status_code=404, detail="Tệp không còn tồn tại trên máy chủ")
+            return FileResponse(str(dest))
         finally:
             conn.close()
 

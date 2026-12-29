@@ -93,6 +93,12 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     )
 
 
+@app.get("/uploads/snaps/{filename:path}")
+def block_public_snaps(filename: str):
+    from fastapi.responses import JSONResponse
+    return JSONResponse({"detail": "Ảnh/video SnapCam là nội dung riêng tư"}, status_code=403)
+
+
 app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
 
 
@@ -2248,6 +2254,45 @@ def global_search(
     }
 
 
+def _yokki_blocked_set(conn, uid: int) -> set[int]:
+    out = set()
+    if hasattr(conn, "_conn"):
+        cur = conn._conn.cursor()
+        try:
+            cur.execute("SAVEPOINT yokki_blk_set")
+            cur.execute(
+                "SELECT blocker_id, blocked_id FROM user_blocks WHERE blocker_id = %s OR blocked_id = %s",
+                (uid, uid),
+            )
+            for r in cur.fetchall():
+                out.add(r[1] if r[0] == uid else r[0])
+            cur.execute("RELEASE SAVEPOINT yokki_blk_set")
+        except Exception:
+            try:
+                cur.execute("ROLLBACK TO SAVEPOINT yokki_blk_set")
+                cur.execute("RELEASE SAVEPOINT yokki_blk_set")
+            except Exception:
+                pass
+    else:
+        try:
+            for r in conn.execute(
+                "SELECT blocker_id, blocked_id FROM user_blocks WHERE blocker_id = ? OR blocked_id = ?",
+                (uid, uid),
+            ).fetchall():
+                out.add(r["blocked_id"] if r["blocker_id"] == uid else r["blocker_id"])
+        except Exception:
+            pass
+    return out
+
+
+def _yokki_is_accepted_friend(conn, a: int, b: int) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM friendships WHERE status = 'accepted' AND ((user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?)) LIMIT 1",
+        (a, b, b, a),
+    ).fetchone()
+    return row is not None
+
+
 # Social Graph (Friends & Follows)
 @app.get("/api/users")
 def list_users(u: dict = Depends(get_current_user)):
@@ -2294,14 +2339,23 @@ def list_users(u: dict = Depends(get_current_user)):
             for sr in streak_rows
         }
 
+        blocked_set = _yokki_blocked_set(conn, uid)
         result = []
         for r in rows:
             other_id = r["id"]
+            if other_id in blocked_set:
+                continue
             item = dict(r)
-            item["online"] = other_id in clients
+            fs_st = fs_map.get(other_id, "none")
+            is_fr = (fs_st == "accepted")
+            item["online"] = (other_id in clients) if is_fr else False
             lo, hi = (uid, other_id) if uid < other_id else (other_id, uid)
-            item["streak"] = streak_map.get(f"{lo}:{hi}", {"count": 0, "last_active_date": None})
-            item["friendship_status"] = fs_map.get(other_id, "none")
+            item["streak"] = (
+                streak_map.get(f"{lo}:{hi}", {"count": 0, "last_active_date": None})
+                if is_fr
+                else {"count": 0, "last_active_date": None}
+            )
+            item["friendship_status"] = fs_st
             item["is_following"] = other_id in following_set
             result.append(item)
         return result
@@ -2595,9 +2649,10 @@ def get_messages(peer_id: int, u: dict = Depends(get_current_user)):
             item["attachment_url"] = ""
         item["reactions"] = reactions_map.get(r["id"], [])
         messages.append(item)
-    streak = get_streak(conn, u["id"], peer_id)
+    is_fr = _yokki_is_accepted_friend(conn, u["id"], peer_id)
+    streak = get_streak(conn, u["id"], peer_id) if is_fr else {"count": 0, "last_active_date": None}
     conn.close()
-    return {"messages": messages, "streak": streak}
+    return {"messages": messages, "streak": streak, "is_friend": is_fr}
 
 
 @app.post("/api/messages/{message_id}/reaction")
@@ -2681,11 +2736,15 @@ async def ws_endpoint(websocket: WebSocket, user_id: int):
                     continue
                 created = now_iso()
                 conn = get_db()
+                if peer_id in _yokki_blocked_set(conn, user_id):
+                    conn.close()
+                    continue
+                is_fr = _yokki_is_accepted_friend(conn, user_id, peer_id)
                 cur = conn.execute(
                     "INSERT INTO messages (sender_id, receiver_id, content, attachment_url, created_at) VALUES (?, ?, ?, ?, ?)",
                     (user_id, peer_id, content, attachment_url, created),
                 )
-                streak_count = update_streak(conn, user_id, peer_id)
+                streak_count = update_streak(conn, user_id, peer_id) if is_fr else 0
                 conn.commit()
                 msg_id = cur.lastrowid
                 conn.close()
