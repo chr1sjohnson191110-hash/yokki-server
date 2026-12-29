@@ -1339,4 +1339,294 @@ def register_yokki_ext(
         finally:
             conn.close()
 
+
+    # === EXT_V2_PATCH ===
+    posts_dir = upload_dir / "posts"
+    posts_dir.mkdir(parents=True, exist_ok=True)
+
+    class ExtPostCreateBody(BaseModel):
+        content: str = ""
+        tags: str = ""
+        media_url: str = ""
+        extra_media: list[str] = []
+        privacy: str = "public"
+        mood: str = ""
+        checkin: str = ""
+
+    class ExtGroupSettingsBody(BaseModel):
+        name: Optional[str] = None
+        theme: Optional[str] = None
+        is_pinned: Optional[bool] = None
+        is_muted: Optional[bool] = None
+
+    @router.get("/health")
+    def ext_health():
+        conn = get_db()
+        try:
+            tables = [
+                "users", "posts", "short_videos", "notifications",
+                "user_blocks", "user_reports", "profile_views", "user_notes",
+                "instant_snaps", "chat_settings", "chat_groups", "streak_pets",
+            ]
+            counts = {}
+            for t in tables:
+                try:
+                    counts[t] = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                except Exception as ex:
+                    counts[t] = f"ERR:{type(ex).__name__}"
+            return {"ok": True, "postgres": use_postgres, "counts": counts}
+        finally:
+            conn.close()
+
+    @router.post("/posts/upload-media")
+    async def ext_upload_post_media(file: UploadFile = File(...), u: dict = Depends(get_current_user)):
+        ext = _safe_ext(file.filename)
+        if ext in ALLOWED_IMAGE_EXT:
+            max_b = MAX_SNAP_IMAGE_BYTES
+            mtype = "image"
+        elif ext in ALLOWED_VIDEO_EXT:
+            max_b = MAX_SNAP_VIDEO_BYTES
+            mtype = "video"
+        else:
+            raise HTTPException(status_code=400, detail="Định dạng file không hỗ trợ")
+        raw = await file.read()
+        if len(raw) > max_b:
+            raise HTTPException(status_code=413, detail="Dung lượng file quá lớn")
+        fname = f"{uuid.uuid4().hex}{ext}"
+        (posts_dir / fname).write_bytes(raw)
+        return {"url": f"/uploads/posts/{fname}", "media_type": mtype}
+
+    @router.post("/posts/create")
+    def ext_create_post(body: ExtPostCreateBody, u: dict = Depends(get_current_user)):
+        content = (body.content or "").strip()
+        if len(content) > MAX_POST_CHARS:
+            raise HTTPException(status_code=400, detail=f"Bài đăng tối đa {MAX_POST_CHARS} ký tự")
+        if not content and not body.media_url and not body.extra_media:
+            raise HTTPException(status_code=400, detail="Cần nhập nội dung hoặc đính kèm ảnh/video")
+        priv = body.privacy if body.privacy in ("public", "friends", "private") else "public"
+        first_media = (body.media_url or "").strip()[:300]
+        extras = [x.strip()[:300] for x in (body.extra_media or []) if x and x.strip()][:10]
+        if not first_media and extras:
+            first_media = extras[0]
+            extras = extras[1:]
+        conn = get_db()
+        try:
+            now_s = now_iso()
+            cur = conn.execute(
+                """
+                INSERT INTO posts (user_id, content, tags, media_url, privacy, share_count, updated_at, created_at, mood, checkin, extra_media_json)
+                VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                """,
+                (
+                    u["id"], content, (body.tags or "").strip()[:200], first_media,
+                    priv, now_s, now_s, (body.mood or "").strip()[:80],
+                    (body.checkin or "").strip()[:120], json.dumps(extras),
+                ),
+            )
+            conn.commit()
+            return {"id": cur.lastrowid, "ok": True, "privacy": priv}
+        finally:
+            conn.close()
+
+    @router.get("/feed/ranked")
+    def ext_ranked_feed(u: dict = Depends(get_current_user)):
+        conn = get_db()
+        try:
+            fids = _friend_ids(conn, u["id"])
+            blocked_rows = conn.execute(
+                "SELECT blocker_id, blocked_id FROM user_blocks WHERE blocker_id = ? OR blocked_id = ?",
+                (u["id"], u["id"]),
+            ).fetchall()
+            blocked_ids = {b["blocked_id"] if b["blocker_id"] == u["id"] else b["blocker_id"] for b in blocked_rows}
+            followers_rows = conn.execute(
+                "SELECT following_id, COUNT(*) AS c FROM follows GROUP BY following_id"
+            ).fetchall()
+            follower_map = {r["following_id"]: r["c"] for r in followers_rows}
+            rows = conn.execute(
+                """
+                SELECT p.id, p.user_id, p.content, p.tags, p.media_url, p.privacy, p.share_count,
+                       p.created_at, p.mood, p.checkin, p.extra_media_json, p.repost_of_id,
+                       us.username, us.display_name, us.avatar_url, us.role, us.is_private
+                FROM posts p
+                JOIN users us ON us.id = p.user_id
+                ORDER BY p.id DESC
+                LIMIT 150
+                """
+            ).fetchall()
+            out = []
+            for p in rows:
+                aid = p["user_id"]
+                if aid in blocked_ids:
+                    continue
+                is_me = aid == u["id"]
+                is_fr = aid in fids
+                priv_profile = bool(p["is_private"])
+                p_priv = p["privacy"] or "public"
+                if not is_me:
+                    if priv_profile and not is_fr:
+                        continue
+                    if p_priv == "private":
+                        continue
+                    if p_priv == "friends" and not is_fr:
+                        continue
+                score = p["id"] + (500 if is_fr else 0) + (300 if p["role"] == "owner" else 0) + min(400, follower_map.get(aid, 0) * 10)
+                d = dict(p)
+                d["score"] = score
+                try:
+                    d["extra_media"] = json.loads(d.get("extra_media_json") or "[]")
+                except Exception:
+                    d["extra_media"] = []
+                out.append(d)
+            out.sort(key=lambda x: x["score"], reverse=True)
+            return out
+        finally:
+            conn.close()
+
+    @router.post("/posts/{post_id}/repost")
+    def ext_repost(post_id: int, u: dict = Depends(get_current_user)):
+        conn = get_db()
+        try:
+            orig = conn.execute(
+                """
+                SELECT p.*, us.display_name, us.username, us.is_private
+                FROM posts p JOIN users us ON us.id = p.user_id
+                WHERE p.id = ?
+                """,
+                (post_id,),
+            ).fetchone()
+            if not orig:
+                raise HTTPException(status_code=404, detail="Không tìm thấy bài gốc")
+            if orig["user_id"] != u["id"]:
+                if (orig["privacy"] or "public") == "private":
+                    raise HTTPException(status_code=403, detail="Bài viết riêng tư không thể đăng lại")
+                if (bool(orig["is_private"]) or (orig["privacy"] or "public") == "friends") and not _is_friend(conn, u["id"], orig["user_id"]):
+                    raise HTTPException(status_code=403, detail="Chỉ bạn bè mới đăng lại được bài này")
+            now_s = now_iso()
+            prefix = f"Đăng lại từ @{orig['username']}:\n"
+            body_text = (prefix + (orig["content"] or ""))[:MAX_POST_CHARS]
+            cur = conn.execute(
+                """
+                INSERT INTO posts (user_id, content, tags, media_url, privacy, share_count, updated_at, created_at, mood, checkin, extra_media_json, repost_of_id)
+                VALUES (?, ?, ?, ?, 'public', 0, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    u["id"], body_text, orig["tags"] or "", orig["media_url"] or "",
+                    now_s, now_s, orig["mood"] or "", orig["checkin"] or "",
+                    orig["extra_media_json"] or "[]", post_id,
+                ),
+            )
+            conn.execute("UPDATE posts SET share_count = COALESCE(share_count, 0) + 1 WHERE id = ?", (post_id,))
+            conn.commit()
+            return {"id": cur.lastrowid, "repost_of_id": post_id, "ok": True}
+        finally:
+            conn.close()
+
+    @router.get("/posts/{post_id}")
+    def ext_get_single_post(post_id: int, u: dict = Depends(get_current_user)):
+        conn = get_db()
+        try:
+            row = conn.execute(
+                """
+                SELECT p.*, us.username, us.display_name, us.avatar_url, us.is_private
+                FROM posts p JOIN users us ON us.id = p.user_id
+                WHERE p.id = ?
+                """,
+                (post_id,),
+            ).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng")
+            aid = row["user_id"]
+            if aid != u["id"]:
+                by_me, by_them = _is_blocked_either(conn, u["id"], aid)
+                if by_me or by_them:
+                    raise HTTPException(status_code=403, detail="Không có quyền xem bài đăng này")
+                is_fr = _is_friend(conn, u["id"], aid)
+                if bool(row["is_private"]) and not is_fr:
+                    raise HTTPException(status_code=403, detail="Trang cá nhân đang khóa")
+                if (row["privacy"] or "public") == "private":
+                    raise HTTPException(status_code=403, detail="Bài đăng riêng tư")
+                if (row["privacy"] or "public") == "friends" and not is_fr:
+                    raise HTTPException(status_code=403, detail="Bài đăng chỉ dành cho bạn bè")
+            d = dict(row)
+            try:
+                d["extra_media"] = json.loads(d.get("extra_media_json") or "[]")
+            except Exception:
+                d["extra_media"] = []
+            return d
+        finally:
+            conn.close()
+
+    @router.get("/shorts/{short_id}")
+    def ext_get_single_short(short_id: int, u: dict = Depends(get_current_user)):
+        conn = get_db()
+        try:
+            row = conn.execute(
+                """
+                SELECT s.*, us.username, us.display_name, us.avatar_url
+                FROM short_videos s JOIN users us ON us.id = s.user_id
+                WHERE s.id = ?
+                """,
+                (short_id,),
+            ).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Không tìm thấy video ngắn")
+            return dict(row)
+        finally:
+            conn.close()
+
+    @router.put("/groups/{group_id}/settings")
+    def ext_group_settings(group_id: int, body: ExtGroupSettingsBody, u: dict = Depends(get_current_user)):
+        conn = get_db()
+        try:
+            me = conn.execute(
+                "SELECT * FROM chat_group_members WHERE group_id = ? AND user_id = ?",
+                (group_id, u["id"]),
+            ).fetchone()
+            if not me:
+                raise HTTPException(status_code=403, detail="Bạn không thuộc nhóm này")
+            if body.name is not None and len(body.name.strip()) >= 2:
+                conn.execute("UPDATE chat_groups SET name = ? WHERE id = ?", (body.name.strip()[:80], group_id))
+            if body.theme is not None and body.theme in ALLOWED_CHAT_THEMES:
+                conn.execute("UPDATE chat_groups SET theme = ? WHERE id = ?", (body.theme, group_id))
+            if body.is_pinned is not None:
+                conn.execute(
+                    "UPDATE chat_group_members SET is_pinned = ? WHERE group_id = ? AND user_id = ?",
+                    (1 if body.is_pinned else 0, group_id, u["id"]),
+                )
+            if body.is_muted is not None:
+                conn.execute(
+                    "UPDATE chat_group_members SET is_muted = ? WHERE group_id = ? AND user_id = ?",
+                    (1 if body.is_muted else 0, group_id, u["id"]),
+                )
+            conn.commit()
+            return {"ok": True}
+        finally:
+            conn.close()
+
+    @router.delete("/groups/{group_id}/leave")
+    def ext_leave_group(group_id: int, u: dict = Depends(get_current_user)):
+        conn = get_db()
+        try:
+            conn.execute(
+                "DELETE FROM chat_group_members WHERE group_id = ? AND user_id = ?",
+                (group_id, u["id"]),
+            )
+            conn.commit()
+            return {"ok": True}
+        finally:
+            conn.close()
+
+    @router.post("/calls/{call_id}/end")
+    def ext_end_call(call_id: int, status: str = Query("ended"), u: dict = Depends(get_current_user)):
+        conn = get_db()
+        try:
+            conn.execute(
+                "UPDATE call_logs SET status = ?, ended_at = ? WHERE id = ? AND (caller_id = ? OR callee_id = ?)",
+                (status[:20], now_iso(), call_id, u["id"], u["id"]),
+            )
+            conn.commit()
+            return {"ok": True}
+        finally:
+            conn.close()
+
     app.include_router(router)
